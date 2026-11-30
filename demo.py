@@ -47,3 +47,32 @@ with TemporaryDirectory() as tmp:
     print('Live plan retried after reopen:', view.commit_plan(live_plan))
     print('Live plan replayed:', view.commit_plan(live_plan))
     print('Allocation:', view.allocation())
+
+# -- supply side: admission, a safe drain and a lost node confirmation --------
+from placement import PlacementView
+from simulator import NodeSimulator
+
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / 'placement.sqlite'
+    nodes = {'a': 4, 'b': 4, 'c': 2, 'd': 2, 'e': 2}
+    demand = DemandView(path)
+    demand.configure_capacity(8)
+    demand.apply({'w-rollout': ('rollout', 8)})
+    demand.commit_plan(demand.plan('rollout'))
+    monkey = NodeSimulator(nodes)
+    view = PlacementView(path, nodes, monkey)
+
+    print('Admit A:', view.admit('A', 'rollout', 4, {'a', 'b'}))
+    print('Admit B:', view.admit('B', 'rollout', 2, {'b', 'c', 'd', 'e'}))
+    print('Drain a:', view.begin_drain('a'))
+    print('Admit C:', view.admit('C', 'rollout', 1, {'b', 'c'}),
+          '->', view.placements()['C'][1], '(b would strand A)')
+
+    monkey.fail_create('after')              # target copy lands, confirmation lost
+    print('Advance after lost create:', view.advance_drain(),
+          'B still serves', view.placements()['B'][1])
+    view = PlacementView(path, nodes, monkey)  # another process takes over
+    print('Advance after reopen:', view.advance_drain())
+    print('Advance again:', view.advance_drain())
+    print('Retired a is empty:', monkey.copies_on('a') == {})
+    print('Placements:', {g: p[1] for g, p in sorted(view.placements().items())})

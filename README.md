@@ -66,6 +66,62 @@ python3 -m venv .venv
 .venv/bin/python demo.py
 ```
 
+## Supply-side placement and drain
+
+`PlacementView(path, nodes, provider)` is the supply-side entry point. `path` is the same SQLite database `DemandView` uses; `nodes` maps two to five node names to physical capacities (1 to `2**63 - 1`). The topology is fixed on first use and reopening with a different one raises `ValueError`. The provider is any object with `inventory()`, `create_copy(copy_id, group, node, units, source_copy_id=None)` and `remove_copy(copy_id)`; `simulator.NodeSimulator` is a local implementation. Control state lives in SQLite, copies live in the provider, and a different process may continue between calls.
+
+`admit(group, pool, units, allowed_nodes)` places one indivisible group:
+
+- `placed` — a new group was admitted, or the same group was retried with the same pool/size/allowed set (no second copy is created).
+- `quota` — `units` exceeds what `allocation()` still approves for the pool, counting every already-admitted group once and ignoring warm or stale copies. Existing groups keep serving, and a lowered allocation does not block their migration.
+- `no_placement` — no allowed, non-draining, non-retired node fits physically, or landing there would make the in-flight drain impossible within the remaining moves.
+- `ValueError` — invalid arguments, a same-name conflict or more than eight groups.
+
+`placements()` returns `{group: (pool, node, units, copy_id)}` for the currently served copy of every group.
+
+`begin_drain(node)` returns `started`, `busy` (another drain is active), `infeasible`, or raises `ValueError` for an unknown/retired node. To be accepted, the current placements plus physical stored copies must allow a sequence of at most three whole-group migrations that ends with the node storing no copy. The controller may move groups on other nodes to clear a path. `advance_drain()` performs at most one migration and returns:
+
+- `progress` — a group moved, or the cleanup left over from a previous copy finished.
+- `drained` — the node has no copies left and is now retired.
+- `retry` — the node raised `TimeoutError`; no other node write was attempted. The unsettled copy is resolved on the next call, even after a reopen.
+- `idle` — no drain is active.
+
+Every migration copies the whole group to its target, persists the service switch, then removes the old copy. The remaining move budget is persisted, so reopening never refills it. `placements()` never names a copy that is absent from `inventory()`, and a node is retired only after its physical inventory is empty.
+
+### Telling the outcomes apart
+
+```python
+from placement import PlacementView
+from simulator import NodeSimulator
+from view import DemandView
+
+nodes = {'a': 4, 'b': 4, 'c': 2, 'd': 2, 'e': 2}
+demand = DemandView('lab.sqlite')
+demand.configure_capacity(8)
+demand.apply({'w': ('rollout', 8)})
+demand.commit_plan(demand.plan('rollout'))
+
+sim = NodeSimulator(nodes)
+view = PlacementView('lab.sqlite', nodes, sim)
+view.admit('A', 'rollout', 4, {'a', 'b'})
+view.admit('B', 'rollout', 2, {'b', 'c', 'd', 'e'})
+view.begin_drain('a')
+
+assert view.admit('C', 'rollout', 1, {'b', 'c'}) == 'placed'
+
+demand.apply({'w': ('rollout', 9)})                  # more demand than approval
+assert view.admit('D', 'rollout', 2, {'e'}) == 'quota'   # approved units ran out
+
+sim.fail_create('after')                             # copy lands, reply is lost
+assert view.advance_drain() == 'retry'               # keep the connection
+assert view.advance_drain() == 'progress'            # resumes the same copy
+while view.advance_drain() == 'progress':
+    pass
+assert sim.copies_on('a') == {}                      # then `drained`
+```
+
+`quota` means the old `DemandView` plan has not released units (fix with a shrink plan); `no_placement` means the node topology cannot take the group safely; `infeasible` at `begin_drain` means no three-move plan exists at all; `retry` means the node timed out and the next `advance_drain()` call continues the same migration. `test_placement.py` drives all four acceptance scenarios through these public interfaces and also inspects the simulator's physical inventory after every write.
+
 ```text
 Provision before: (('batch', 7),)
 Provision after reopen: (('live', 6),)
@@ -81,4 +137,16 @@ Release old: applied
 Live plan retried after reopen: applied
 Live plan replayed: replayed
 Allocation: (('live', 13), ('stable', 2))
+```
+
+```text
+Admit A: placed
+Admit B: placed
+Drain a: started
+Admit C: placed -> c (b would strand A)
+Advance after lost create: retry B still serves b
+Advance after reopen: progress
+Advance again: drained
+Retired a is empty: True
+Placements: {'A': 'b', 'B': 'd', 'C': 'c'}
 ```
